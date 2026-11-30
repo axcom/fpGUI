@@ -262,6 +262,12 @@ function OH_Drawing_FontGetTextSize(font: POH_Drawing_Font): Single; cdecl; exte
 function OH_Drawing_FontGetMetrics(font: POH_Drawing_Font; metrics: POH_Drawing_FontMetrics): Int32; cdecl; external LIB_DRAWING;
 function OH_Drawing_FontMeasureText(font: POH_Drawing_Font; text: Pointer; byteLength: QWord;
   encoding: TOH_Drawing_TextEncoding; bounds: POH_Drawing_Rect; textWidth: PSingle): Int32; cdecl; external LIB_DRAWING;
+{ API 12+: UTF-8 文本 → glyph 索引。返回 glyph 数量；glyph=0 表示当前
+  typeface 没有该字符的字形（比 MeasureText>0 可靠，OHOS 对缺字会返回
+  .notdef 正宽度）。 }
+function OH_Drawing_FontTextToGlyphs(font: POH_Drawing_Font; text: Pointer;
+  byteLength: Cardinal; encoding: TOH_Drawing_TextEncoding;
+  glyphs: PWord; maxGlyphCount: Int32): Cardinal; cdecl; external LIB_DRAWING;
 
 { TextBlob API }
 function OH_Drawing_TextBlobCreateFromText(text: PChar; length: QWord;

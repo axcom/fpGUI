@@ -134,10 +134,15 @@ type
     function    ResolveFallbackWidth(const ch: string; var AWidth: Single): Boolean;
     function    ResolveFallbackFont(const ch: string;
       var AUseFont: POH_Drawing_Font; var AWidth: Single): Boolean;
+    { 现有 fallback 链里没有该字形时，按实际 codepoint 向系统 FontMgr
+      要一个字体，并追加进链（后续字符直接命中）。 }
+    function    ResolveSystemFallback(const ch: string;
+      var AUseFont: POH_Drawing_Font; var AWidth: Single): Boolean;
     procedure   RefreshMetrics;
   public
     constructor Create(const afontdesc: string); override;
     destructor Destroy; override;
+    function  HasGlyph(AFont: POH_Drawing_Font; const ch: string): Boolean;
     function  GetAscent: Integer; override;
     function  GetDescent: Integer; override;
     function  GetHeight: Integer; override;
@@ -157,9 +162,19 @@ type
   TfpgOhosImage = class(TfpgImageBase)
   protected
     FNativeBitmap: POH_Drawing_Bitmap;
+    { FNativeBitmap 当前对应的 ImageData Generation。Invalidate 只增加
+      Generation；SyncNativeRegion / UpdateImage 同步像素后把这里对齐。 }
+    FNativeGeneration: Cardinal;
     procedure DoFreeImage; override;
     procedure DoInitImage(acolordepth, awidth, aheight: integer; aimgdata: Pointer); override;
     procedure DoInitImageMask(awidth, aheight: integer; aimgdata: Pointer); override;
+  public
+    { 把 ImageData 的 [AX,AY,AW,AH] 区域同步到原生位图（R/B 交换）。
+      调用方在原位修改 ImageData 后必须调用它，否则 DrawImagePart /
+      StretchDraw 仍会采样上一次 UpdateImage 留下的快照。 }
+    procedure SyncNativeRegion(AX, AY, AW, AH: Integer);
+    { ImageData 自上次同步后变过就整图同步。画布在原生位图 blit 前调用。 }
+    procedure EnsureNativeCurrent;
   end;
 
 { TfpgOhosCanvas }
@@ -234,6 +249,8 @@ type
     function    GetBitmapHeight: Integer;
     function    GetBitmapPixels: Pointer;
     procedure   DrawString(x, y: TfpgCoord; const txt: string); override;
+    procedure   UpdateImageRegion(AImage: TfpgImageBase;
+      X, Y, W, H: Integer); override;
     procedure   CopyRect(ADest_x, ADest_y: TfpgCoord; ASrcCanvas: TfpgCanvasBase; var ASrcRect: TfpgRect); override;
     procedure   GradientFill(ARect: TfpgRect; AStart, AStop: TfpgColor; ADirection: TGradientDirection); override;
     constructor Create(awidget: TfpgWidgetBase); override;
@@ -628,6 +645,13 @@ function OhosResolveFontToken(const AToken: string; ABold, AItalic: Boolean;
   用于 /system/fonts 路径不可读的设备。调用者负责销毁。 }
 function OhosTrySystemTypefaceForChar(AChar: LongWord; ABold, AItalic: Boolean;
   out APath: string): POH_Drawing_Typeface;
+{ 可靠的“当前字体是否有该字形”判断：OH_Drawing_FontTextToGlyphs 返回
+  glyph index；0 表示缺字。OHOS 的 MeasureText 对缺字会返回 .notdef
+  正宽度（甚至用系统字体测量），不能作为缺字判据。 }
+function OhosFontHasGlyph(AFont: POH_Drawing_Font; const ch: string): Boolean;
+{ 用系统 FontMgr 按实际字符匹配 typeface（调用者负责 Destroy）。
+  比启动时只探测 U+4E2D 更通用：Arabic/Thai/Devanagari/emoji 都能命中。 }
+function OhosMatchSystemTypefaceForChar(AChar: LongWord; ABold, AItalic: Boolean): POH_Drawing_Typeface;
 { 扫描应用字体目录中的 .ttf/.ttc，返回完整路径列表（调用者释放）。 }
 function OhosScanAppFontFiles: TStringList;
 
@@ -908,6 +932,15 @@ var
     进程级单例，首次创建后复用，避免每帧 CreateFromFile/Destroy。 }
   gFallbackTypeface: POH_Drawing_Typeface = nil;
   gFallbackTypefacePath: string = '';
+  { 进程级 FontMgr：系统字体按字符匹配用，避免每个字符 Create/Destroy。 }
+  gSharedFontMgr: POH_Drawing_FontMgr = nil;
+
+function OhosSharedFontMgr: POH_Drawing_FontMgr;
+begin
+  if gSharedFontMgr = nil then
+    gSharedFontMgr := OH_Drawing_FontMgrCreate;
+  Result := gSharedFontMgr;
+end;
 
 const
   RTLD_DEFAULT = Pointer(-1);
@@ -1524,10 +1557,57 @@ begin
   end;
 end;
 
+{ Encode one code point as UTF-8 (used for >$FFFF system font probes). }
+function OhosCodepointToUtf8(AChar: LongWord): string;
+begin
+  if AChar < $80 then
+  begin
+    SetLength(Result, 1);
+    Result[1] := AnsiChar(AChar);
+  end
+  else if AChar < $800 then
+  begin
+    SetLength(Result, 2);
+    Result[1] := AnsiChar($C0 or (AChar shr 6));
+    Result[2] := AnsiChar($80 or (AChar and $3F));
+  end
+  else if AChar < $10000 then
+  begin
+    SetLength(Result, 3);
+    Result[1] := AnsiChar($E0 or (AChar shr 12));
+    Result[2] := AnsiChar($80 or ((AChar shr 6) and $3F));
+    Result[3] := AnsiChar($80 or (AChar and $3F));
+  end
+  else
+  begin
+    SetLength(Result, 4);
+    Result[1] := AnsiChar($F0 or (AChar shr 18));
+    Result[2] := AnsiChar($80 or ((AChar shr 12) and $3F));
+    Result[3] := AnsiChar($80 or ((AChar shr 6) and $3F));
+    Result[4] := AnsiChar($80 or (AChar and $3F));
+  end;
+end;
+
+{ 当前 typeface 是否有该字符的真实字形。OH_Drawing_FontTextToGlyphs 对
+  缺字返回 glyph index 0；这比 MeasureText>0 可靠（OHOS 的 .notdef 有
+  正 advance，甚至可能用系统字体参与测量）。 }
+function OhosFontHasGlyph(AFont: POH_Drawing_Font; const ch: string): Boolean;
+var
+  glyph: Word;
+  n: Cardinal;
+begin
+  Result := False;
+  if (AFont = nil) or (ch = '') then Exit;
+  glyph := 0;
+  n := OH_Drawing_FontTextToGlyphs(AFont, PChar(ch), Length(ch),
+    TEXT_ENCODING_UTF8, @glyph, 1);
+  Result := (n > 0) and (glyph <> 0);
+end;
+
 { True when the character normally lives outside a Latin-only UI face and
   must be taken from the fallback chain even if the main font reports a
   positive .notdef width.  OHOS returns the .notdef advance (> 0) for a
-  missing glyph, so checking width <= 0 alone never selects CJK fallback. }
+  missing glyph, so checking width <= 0 alone never selects fallback. }
 function OhosCharNeedsFallback(const ch: string): Boolean;
 var
   cp: LongWord;
@@ -1538,6 +1618,8 @@ begin
             ((cp >= $F900) and (cp <= $FAFF)) or   { CJK compatibility }
             ((cp >= $FE30) and (cp <= $FE4F)) or   { CJK compatibility forms }
             ((cp >= $FF00) and (cp <= $FFEF)) or   { fullwidth forms }
+            ((cp >= $2600) and (cp <= $27BF)) or   { misc symbols, dingbats }
+            ((cp >= $1F000) and (cp <= $1FAFF)) or { emoji / pictographs }
             (cp >= $20000);                        { CJK extensions B+ }
 end;
 
@@ -1974,27 +2056,14 @@ end;
 function TfpgOhosFontResource.ResolveFallbackWidth(const ch: string;
   var AWidth: Single): Boolean;
 var
-  i: Integer;
-  w: Single;
+  f: POH_Drawing_Font;
 begin
-  Result := False;
-  for i := 0 to High(FFallbackFonts) do
-  begin
-    w := 0;
-    if OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch), Length(ch),
-      TEXT_ENCODING_UTF8, nil, @w) = 0 then
-    begin
-      if w > 0 then
-      begin
-        AWidth := w;
-        Result := True;
-        Exit;
-      end;
-    end;
-  end;
+  Result := ResolveFallbackFont(ch, f, AWidth);
 end;
 
-{ 在 fallback 链中定位可渲染该字符的字体（绘制用），并返回其宽度。 }
+{ 在 fallback 链中定位可渲染该字符的字体（绘制用），并返回其宽度。
+  必须用 HasGlyph 而不是 MeasureText>0 判定，否则 .notdef 正宽度会
+  把真正有字形的字体挡在后面。链里没有时再向系统 FontMgr 要。 }
 function TfpgOhosFontResource.ResolveFallbackFont(const ch: string;
   var AUseFont: POH_Drawing_Font; var AWidth: Single): Boolean;
 var
@@ -2003,20 +2072,71 @@ var
 begin
   Result := False;
   for i := 0 to High(FFallbackFonts) do
-  begin
-    w := 0;
-    if OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch), Length(ch),
-      TEXT_ENCODING_UTF8, nil, @w) = 0 then
+    if (FFallbackFonts[i] <> nil) and OhosFontHasGlyph(FFallbackFonts[i], ch) then
     begin
-      if w > 0 then
-      begin
-        AUseFont := FFallbackFonts[i];
-        AWidth := w;
-        Result := True;
-        Exit;
-      end;
+      w := 0;
+      OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch), Length(ch),
+        TEXT_ENCODING_UTF8, nil, @w);
+      AUseFont := FFallbackFonts[i];
+      AWidth := w;
+      Exit(True);
     end;
+
+  Result := ResolveSystemFallback(ch, AUseFont, AWidth);
+end;
+
+{ 链里没有该字形：按实际 codepoint 向系统 FontMgr 要一个 typeface，
+  建一个与主链同字号的 font 并追加进链（后续字符直接命中）。 }
+function TfpgOhosFontResource.ResolveSystemFallback(const ch: string;
+  var AUseFont: POH_Drawing_Font; var AWidth: Single): Boolean;
+var
+  cp: LongWord;
+  tf: POH_Drawing_Typeface;
+  f: POH_Drawing_Font;
+  w: Single;
+begin
+  Result := False;
+  cp := OhosUtf8CodePoint(ch);
+  if cp = 0 then Exit;
+
+  tf := OhosMatchSystemTypefaceForChar(cp, FIsBold, FIsItalic);
+  if tf = nil then Exit;
+
+  f := OH_Drawing_FontCreate();
+  if f = nil then
+  begin
+    OH_Drawing_TypefaceDestroy(tf);
+    Exit;
   end;
+  OH_Drawing_FontSetTypeface(f, tf);
+  OH_Drawing_FontSetTextSize(f, FHeight);
+  { 系统匹配已经按 FIsBold 请求了粗体 style，不再叠加 fake bold，
+    避免双重加粗。 }
+  if not OhosFontHasGlyph(f, ch) then
+  begin
+    OH_Drawing_FontDestroy(f);
+    OH_Drawing_TypefaceDestroy(tf);
+    Exit;
+  end;
+
+  SetLength(FFallbackTypefaces, Length(FFallbackTypefaces) + 1);
+  FFallbackTypefaces[High(FFallbackTypefaces)] := tf;
+  SetLength(FFallbackFonts, Length(FFallbackFonts) + 1);
+  FFallbackFonts[High(FFallbackFonts)] := f;
+
+  fpGUI_Hilog(LOG_INFO, 'FONT FALLBACK LAZY: cp=U+' + IntToHex(cp, 4));
+
+  w := 0;
+  OH_Drawing_FontMeasureText(f, PChar(ch), Length(ch), TEXT_ENCODING_UTF8, nil, @w);
+  AUseFont := f;
+  AWidth := w;
+  Result := True;
+end;
+
+function TfpgOhosFontResource.HasGlyph(AFont: POH_Drawing_Font;
+  const ch: string): Boolean;
+begin
+  Result := OhosFontHasGlyph(AFont, ch);
 end;
 
 procedure TfpgOhosFontResource.RefreshMetrics;
@@ -2111,9 +2231,10 @@ begin
     if FNativeFont <> nil then
     begin
       fallbackFound := False;
-      { CJK/宽字符：OHOS 对缺字形返回 .notdef 宽度（> 0），不能只用
-        width <= 0 判断；先按字符取 fallback，保持与绘制一致。 }
-      if OhosCharNeedsFallback(ch) then
+      { 主字体缺字（glyph=0）或 CJK/emoji 范围：先按 fallback 链取宽，
+        保持与绘制一致；链里没有再问系统。不要只用 width<=0 判断，
+        OHOS 对缺字会返回 .notdef 正宽度。 }
+      if OhosCharNeedsFallback(ch) or (not OhosFontHasGlyph(FNativeFont, ch)) then
         fallbackFound := ResolveFallbackWidth(ch, textWidth);
 
       if not fallbackFound then
@@ -2163,6 +2284,7 @@ begin
     OH_Drawing_BitmapDestroy(FNativeBitmap);
     FNativeBitmap := nil;
   end;
+  FNativeGeneration := 0;
 end;
 
 procedure TfpgOhosImage.DoInitImage(acolordepth, awidth, aheight: integer; aimgdata: Pointer);
@@ -2174,24 +2296,40 @@ var
 begin
   // 守卫：尺寸无效时直接退出，避免 0 尺寸 bitmap 和整数溢出
   if (awidth <= 0) or (aheight <= 0) then Exit;
-  
+
+  { UpdateImage 可能被反复调用（终端的截图路径就会），旧位图必须先销毁，
+    否则每次调用都会泄漏一个原生 bitmap。 }
+  if FNativeBitmap <> nil then
+  begin
+    OH_Drawing_BitmapDestroy(FNativeBitmap);
+    FNativeBitmap := nil;
+  end;
+  FNativeGeneration := 0;
+
   FNativeBitmap := OH_Drawing_BitmapCreate();
   if FNativeBitmap = nil then Exit;
   fmt.colorFormat := COLOR_FORMAT_RGBA_8888;
   fmt.alphaFormat := ALPHA_FORMAT_UNPREMUL;//ALPHA_FORMAT_PREMUL;
   OH_Drawing_BitmapBuild(FNativeBitmap, awidth, aheight, @fmt);
+
+  pixels := OH_Drawing_BitmapGetPixels(FNativeBitmap);
+  if pixels = nil then Exit;
+
   if aimgdata <> nil then
   begin
-    Move(aimgdata^, OH_Drawing_BitmapGetPixels(FNativeBitmap)^, awidth * aheight * 4);
+    Move(aimgdata^, pixels^, awidth * aheight * 4);
     // Swap R/B in each pixel: fpGUI ARGB (memory [B,G,R,A]) → RGBA_8888 ([R,G,B,A])
-    pixels := OH_Drawing_BitmapGetPixels(FNativeBitmap);
     count := awidth * aheight;
     for i := 0 to count - 1 do
     begin
       v := pixels[i];
       pixels[i] := (v and $FF00FF00) or ((v shr 16) and $FF) or ((v shl 16) and $FF0000);
     end;
-  end;
+  end
+  else
+    FillChar(pixels^, awidth * aheight * 4, 0);
+
+  FNativeGeneration := Generation;
 end;
 
 procedure TfpgOhosImage.DoInitImageMask(awidth, aheight: integer; aimgdata: Pointer);
@@ -2205,6 +2343,7 @@ begin
   if aimgdata = nil then Exit;
 
   pixels := OH_Drawing_BitmapGetPixels(FNativeBitmap);
+  if pixels = nil then Exit;
   mask := PByte(aimgdata);
   rowBytes := ((awidth + 31) div 32) * 4;  // DWORD aligned, match fpGUI msklinelen
 
@@ -2227,6 +2366,67 @@ begin
         pixels[pixelIndex] := pixels[pixelIndex] or $FF000000;
       end;
     end;
+end;
+
+procedure TfpgOhosImage.SyncNativeRegion(AX, AY, AW, AH: Integer);
+var
+  srcRow, dstRow: PByte;
+  srcStride, dstStride, nw, nh: Integer;
+  x, y: Integer;
+  src, dst: PLongWord;
+  v: LongWord;
+begin
+  if (FNativeBitmap = nil) or (FImageData = nil) then Exit;
+  if (AW <= 0) or (AH <= 0) then Exit;
+
+  nw := OH_Drawing_BitmapGetWidth(FNativeBitmap);
+  nh := OH_Drawing_BitmapGetHeight(FNativeBitmap);
+  if (nw <= 0) or (nh <= 0) then Exit;
+
+  { 同时裁剪到 fpGUI 图像和原生位图（正常情况下两者同尺寸）。 }
+  if AX < 0 then begin Inc(AW, AX); AX := 0; end;
+  if AY < 0 then begin Inc(AH, AY); AY := 0; end;
+  if AX + AW > FWidth  then AW := FWidth  - AX;
+  if AY + AH > FHeight then AH := FHeight - AY;
+  if AX + AW > nw then AW := nw - AX;
+  if AY + AH > nh then AH := nh - AY;
+  if (AW <= 0) or (AH <= 0) then Exit;
+
+  srcStride := FWidth * 4;
+  dstStride := nw * 4;
+  srcRow := PByte(FImageData) + AY * srcStride + AX * 4;
+  dstRow := PByte(OH_Drawing_BitmapGetPixels(FNativeBitmap)) + AY * dstStride + AX * 4;
+
+  for y := 0 to AH - 1 do
+  begin
+    src := PLongWord(srcRow);
+    dst := PLongWord(dstRow);
+    for x := 0 to AW - 1 do
+    begin
+      v := src[x];
+      { fpGUI $AARRGGBB (memory B,G,R,A) -> RGBA_8888 (memory R,G,B,A) }
+      dst[x] := (v and $FF00FF00) or ((v shr 16) and $FF) or ((v shl 16) and $FF0000);
+    end;
+    Inc(srcRow, srcStride);
+    Inc(dstRow, dstStride);
+  end;
+
+  { 约定：调用方通过 UpdateImageRegion 报告了全部脏区域，同步后即可认为
+    原生位图对当前 Generation 是最新的。 }
+  FNativeGeneration := Generation;
+end;
+
+procedure TfpgOhosImage.EnsureNativeCurrent;
+begin
+  if FImageData = nil then Exit;
+  if FNativeBitmap = nil then
+  begin
+    { 只 AllocateImage 过、从未 UpdateImage 的图像：现在补建原生位图。 }
+    UpdateImage;
+    Exit;
+  end;
+  if FNativeGeneration = Generation then Exit;
+  SyncNativeRegion(0, 0, FWidth, FHeight);
 end;
 
 { ---------------------------------------------------------------------
@@ -2468,6 +2668,8 @@ begin
   if (FCanvas = nil) or (img = nil) then Exit;
   if not (img is TfpgOhosImage) then Exit;
   ohosImg := TfpgOhosImage(img);
+  { ImageData 可能被原位修改过，绝不能采样上一次 UpdateImage 的旧快照。 }
+  ohosImg.EnsureNativeCurrent;
   nativeBmp := ohosImg.FNativeBitmap;
   if nativeBmp = nil then Exit;
 
@@ -2495,6 +2697,8 @@ begin
   if ASource is TfpgOhosImage then
   begin
     ohosImg := TfpgOhosImage(ASource);
+    { 终端只改 ImageData + 调 UpdateImageRegion；这里再兜一层底。 }
+    ohosImg.EnsureNativeCurrent;
     nativeBmp := ohosImg.FNativeBitmap;
     if nativeBmp <> nil then
     begin
@@ -2514,6 +2718,16 @@ begin
   end;
   { 兜底：基类 Mitchel 插值（经 SetPixel，已含 FDelta 与 alpha 修正） }
   inherited DoStretchDraw(x, y, w, h, ASource);
+end;
+
+procedure TfpgOhosCanvas.UpdateImageRegion(AImage: TfpgImageBase;
+  X, Y, W, H: Integer);
+begin
+  { TfpgOhosCanvas 通过原生位图绘制 TfpgOhosImage，而不是直接读 ImageData。
+    调用方原位修改图像后，把脏区域同步进原生位图（终端的网格缓存每帧都
+    走这条路径）。 }
+  if AImage is TfpgOhosImage then
+    TfpgOhosImage(AImage).SyncNativeRegion(X, Y, W, H);
 end;
 
 procedure TfpgOhosCanvas.DoDrawString(x, y: TfpgCoord; const txt: string);
@@ -2606,12 +2820,17 @@ begin
 
     useFont := lFont;
     chW := 0;
-    OH_Drawing_FontMeasureText(lFont, PChar(ch), Length(ch), TEXT_ENCODING_UTF8, nil, @chW);
     fallbackUsed := False;
-    { CJK/宽字符：即使主字体返回了 .notdef 的正宽度，也要尝试 fallback。 }
+    { 主字体缺字（glyph=0）或 CJK/emoji 范围：先走 fallback 链；链里
+      没有再向系统 FontMgr 要。不能用 chW<=0 判断——OHOS 对缺字返回
+      .notdef 正宽度，甚至可能用系统字体参与测量。 }
     if (ohosFntRes <> nil) and
-       (OhosCharNeedsFallback(ch) or (chW <= 0)) then
+       (OhosCharNeedsFallback(ch) or (not ohosFntRes.HasGlyph(lFont, ch))) then
       fallbackUsed := ohosFntRes.ResolveFallbackFont(ch, useFont, chW);
+
+    if not fallbackUsed then
+      OH_Drawing_FontMeasureText(lFont, PChar(ch), Length(ch),
+        TEXT_ENCODING_UTF8, nil, @chW);
 
     lTextBlob := OH_Drawing_TextBlobCreateFromText(PChar(ch), Length(ch), useFont,
       TEXT_ENCODING_UTF8);
@@ -8117,7 +8336,7 @@ var
           if (sr.Attr and faDirectory) = 0 then
           begin
             base := ChangeFileExt(sr.Name, '');
-            if (base <> '') and (Pos('-', base) = 0) and
+            if (base <> '') {and (Pos('-', base) = 0)} and
                (Result.IndexOf(base) < 0) then
               Result.Add(base);
           end;
@@ -8398,6 +8617,63 @@ begin
     Exit;
 end;
 
+{ 用系统 FontMgr 按实际字符匹配一个 typeface，并用 HasGlyph 验证候选
+  真的有该字形；返回的 typeface 由调用者 Destroy。 }
+function OhosMatchSystemTypefaceForChar(AChar: LongWord; ABold, AItalic: Boolean): POH_Drawing_Typeface;
+var
+  mgr: POH_Drawing_FontMgr;
+  style: TOH_Drawing_FontStyleStruct;
+  families: array[0..2] of string;
+  i: Integer;
+  tf: POH_Drawing_Typeface;
+  f: POH_Drawing_Font;
+  s: string;
+  ok: Boolean;
+begin
+  Result := nil;
+  if AChar = 0 then Exit;
+  mgr := OhosSharedFontMgr;
+  if mgr = nil then Exit;
+
+  style.weight := FONT_WEIGHT_400;
+  if ABold then
+    style.weight := FONT_WEIGHT_700;
+  style.width := FONT_WIDTH_NORMAL;
+  if AItalic then
+    style.slant := FONT_STYLE_ITALIC
+  else
+    style.slant := FONT_STYLE_NORMAL;
+
+  { 'sans-serif' 走系统默认通用家族及其 fallback 组；后两个是部分设备
+    上实际存在的具体家族名，匹配不到时继续尝试。 }
+  families[0] := 'sans-serif';
+  families[1] := 'HarmonyOS Sans SC';
+  families[2] := 'Noto Sans CJK SC';
+  s := OhosCodepointToUtf8(AChar);
+
+  for i := 0 to High(families) do
+  begin
+    tf := OH_Drawing_FontMgrMatchFamilyStyleCharacter(mgr,
+      PChar(families[i]), style, nil, 0, Int32(AChar));
+    if tf = nil then
+      Continue;
+
+    ok := False;
+    f := OH_Drawing_FontCreate();
+    if f <> nil then
+    begin
+      OH_Drawing_FontSetTypeface(f, tf);
+      OH_Drawing_FontSetTextSize(f, 32);
+      ok := (s <> '') and OhosFontHasGlyph(f, s);
+      OH_Drawing_FontDestroy(f);
+    end;
+
+    if ok then
+      Exit(tf);
+    OH_Drawing_TypefaceDestroy(tf);
+  end;
+end;
+
 function OhosTrySystemTypefaceForChar(AChar: LongWord; ABold, AItalic: Boolean;
   out APath: string): POH_Drawing_Typeface;
 var
@@ -8407,7 +8683,6 @@ var
   tf, accepted: POH_Drawing_Typeface;
   f: POH_Drawing_Font;
   s: UTF8String;
-  w: Single;
   families: array[0..2] of string;
   i: Integer;
 begin
@@ -8443,13 +8718,8 @@ begin
       begin
         OH_Drawing_FontSetTypeface(f, tf);
         OH_Drawing_FontSetTextSize(f, 32);
-        s := '';
-        if AChar <= $FFFF then
-          s := UTF8Encode(WideString(WideChar(AChar)));
-        w := 0;
-        if (Length(s) > 0) and
-           (OH_Drawing_FontMeasureText(f, PChar(s), Length(s),
-             TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
+        s := OhosCodepointToUtf8(AChar);
+        if (Length(s) > 0) and OhosFontHasGlyph(f, s) then
           accepted := tf;
         OH_Drawing_FontDestroy(f);
       end;
@@ -8882,4 +9152,10 @@ initialization
   ohos_bridge_connect;
   SavedErrorProc := System.ErrorProc;
   System.ErrorProc := @OhosErrorProc;
+finalization
+  if gSharedFontMgr <> nil then
+  begin
+    OH_Drawing_FontMgrDestroy(gSharedFontMgr);
+    gSharedFontMgr := nil;
+  end;
 end.

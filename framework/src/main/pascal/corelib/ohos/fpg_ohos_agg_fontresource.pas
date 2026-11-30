@@ -71,6 +71,10 @@ type
     function    EffectiveSF: Double; inline;   { 唯一的缩放取值点 }
     procedure   RefreshMetrics;
     procedure   BuildFallbackTypefaces;
+    { fallback 链里定位有该字形的字体下标；链里没有时按实际 codepoint
+      向系统 FontMgr 要一个并追加。失败返回 -1。 }
+    function    ResolveFallbackIndex(const ch: string): Integer;
+    function    AppendSystemFallback(const ch: string): Integer;
     function    LoadTypefaceForName(const APathOrFamily: string): POH_Drawing_Typeface;
   public
     constructor Create(const AFontDesc: string); override;
@@ -336,38 +340,28 @@ end;
 
 function TfpgOhosAggFontResource.MeasureLogicalChar(const ch: string): Single;
 var
-  w: Single;
   i: Integer;
 begin
-  if FrIsCJKChar(ch) then
+  Result := 0;
+
+  { CJK/emoji 或主字体缺字形：先走 fallback。fallback 链按 HasGlyph
+    选字体，链里没有再问系统 FontMgr。 }
+  if (FLogicalFont = nil) or FrIsCJKChar(ch) or
+     (not OhosFontHasGlyph(FLogicalFont, ch)) then
   begin
-    for i := 0 to High(FFallbackLogicalFonts) do
+    i := ResolveFallbackIndex(ch);
+    if i >= 0 then
     begin
-      w := 0;
-      if (FFallbackLogicalFonts[i] <> nil) and
-         (OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
-           Length(ch), TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
-        Exit(w);
+      OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
+        Length(ch), TEXT_ENCODING_UTF8, nil, @Result);
+      if Result > 0 then Exit;
+      Result := 0;
     end;
   end;
-  w := 0;
+
   if FLogicalFont <> nil then
     OH_Drawing_FontMeasureText(FLogicalFont, PChar(ch), Length(ch),
-      TEXT_ENCODING_UTF8, nil, @w);
-  if w <= 0 then
-  begin
-    { 主字体缺字形 → CJK/emoji fallback（与窗口路径一致） }
-    for i := 0 to High(FFallbackLogicalFonts) do
-    begin
-      w := 0;
-      if (FFallbackLogicalFonts[i] <> nil) and
-         (OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
-           Length(ch), TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
-        Exit(w);
-    end;
-    w := 0;
-  end;
-  Result := w;
+      TEXT_ENCODING_UTF8, nil, @Result);
 end;
 
 { 主字体（例如应用内置的 arial.ttf）通常只有拉丁字形。CJK 字符一律交给
@@ -421,74 +415,112 @@ function TfpgOhosAggFontResource.SelectDrawFont(const ch: string;
   out ADrawFont: POH_Drawing_Font): Single;
 var
   i: Integer;
-  w: Single;
 begin
   ADrawFont := FNativeFont;
   Result := 0;
+
   if FOffscreen then
   begin
-    if FrIsCJKChar(ch) then
-      for i := 0 to High(FFallbackLogicalFonts) do
+    if (FLogicalFont = nil) or FrIsCJKChar(ch) or
+       (not OhosFontHasGlyph(FLogicalFont, ch)) then
+    begin
+      i := ResolveFallbackIndex(ch);
+      if i >= 0 then
       begin
-        w := 0;
-        if (FFallbackLogicalFonts[i] <> nil) and
-           (OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
-             Length(ch), TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
-        begin
-          ADrawFont := FFallbackFonts[i];
-          Exit(w);
-        end;
+        ADrawFont := FFallbackFonts[i];
+        OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
+          Length(ch), TEXT_ENCODING_UTF8, nil, @Result);
+        Exit;
       end;
+    end;
     if FLogicalFont <> nil then
       OH_Drawing_FontMeasureText(FLogicalFont, PChar(ch), Length(ch),
         TEXT_ENCODING_UTF8, nil, @Result);
-    if Result > 0 then Exit;
-    for i := 0 to High(FFallbackLogicalFonts) do
-    begin
-      w := 0;
-      if (FFallbackLogicalFonts[i] <> nil) and
-         (OH_Drawing_FontMeasureText(FFallbackLogicalFonts[i], PChar(ch),
-           Length(ch), TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
-      begin
-        ADrawFont := FFallbackFonts[i];
-        Exit(w);
-      end;
-    end;
-    Result := 0;
     Exit;
   end;
 
-  { 窗口路径同样不能依赖 width <= 0：OHOS 对缺字形返回 .notdef
-    正宽度，CJK/宽字符先查 fallback。 }
-  if FrIsCJKChar(ch) then
-    for i := 0 to High(FFallbackFonts) do
+  { 窗口路径：主字体缺字（glyph=0）或 CJK/emoji 范围先查 fallback，
+    不能用 MeasureText>0 判断（.notdef 有正宽度）。 }
+  if (FNativeFont = nil) or FrIsCJKChar(ch) or
+     (not OhosFontHasGlyph(FNativeFont, ch)) then
+  begin
+    i := ResolveFallbackIndex(ch);
+    if i >= 0 then
     begin
-      w := 0;
-      if (FFallbackFonts[i] <> nil) and
-         (OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch),
-           Length(ch), TEXT_ENCODING_UTF8, nil, @w) = 0) and (w > 0) then
-      begin
-        ADrawFont := FFallbackFonts[i];
-        Exit(w);
-      end;
+      ADrawFont := FFallbackFonts[i];
+      OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch), Length(ch),
+        TEXT_ENCODING_UTF8, nil, @Result);
+      Exit;
     end;
+  end;
 
   if FNativeFont <> nil then
     OH_Drawing_FontMeasureText(FNativeFont, PChar(ch), Length(ch),
       TEXT_ENCODING_UTF8, nil, @Result);
-  if Result > 0 then Exit;
-  for i := 0 to High(FFallbackFonts) do
+end;
+
+{ 链里没有该字形：按实际 codepoint 向系统 FontMgr 要一个 typeface，
+  同时创建物理字号（绘制）和 96-DPI 逻辑字号（度量）两个 font 追加进链。 }
+function TfpgOhosAggFontResource.AppendSystemFallback(const ch: string): Integer;
+var
+  cp: LongWord;
+  tf: POH_Drawing_Typeface;
+  f, lf: POH_Drawing_Font;
+  lh: Integer;
+begin
+  Result := -1;
+  cp := FrUtf8CodePoint(ch);
+  if cp = 0 then Exit;
+
+  tf := OhosMatchSystemTypefaceForChar(cp, FIsBold, FIsItalic);
+  if tf = nil then Exit;
+
+  f := OH_Drawing_FontCreate;
+  lf := OH_Drawing_FontCreate;
+  if (f = nil) or (lf = nil) then
   begin
-    Result := 0;
-    if (FFallbackFonts[i] <> nil) and
-       (OH_Drawing_FontMeasureText(FFallbackFonts[i], PChar(ch), Length(ch),
-         TEXT_ENCODING_UTF8, nil, @Result) = 0) and (Result > 0) then
-    begin
-      ADrawFont := FFallbackFonts[i];
-      Exit;
-    end;
+    if f <> nil then OH_Drawing_FontDestroy(f);
+    if lf <> nil then OH_Drawing_FontDestroy(lf);
+    OH_Drawing_TypefaceDestroy(tf);
+    Exit;
   end;
-  Result := 0;
+
+  OH_Drawing_FontSetTypeface(f, tf);
+  OH_Drawing_FontSetTextSize(f, FHeight);
+  lh := Round(FPointSize * 96 / 72);
+  if lh < 1 then lh := 1;
+  OH_Drawing_FontSetTypeface(lf, tf);
+  OH_Drawing_FontSetTextSize(lf, lh);
+  { 系统匹配已按 FIsBold 请求粗体 style，不再叠 fake bold，避免双重加粗。 }
+
+  if not OhosFontHasGlyph(f, ch) then
+  begin
+    OH_Drawing_FontDestroy(f);
+    OH_Drawing_FontDestroy(lf);
+    OH_Drawing_TypefaceDestroy(tf);
+    Exit;
+  end;
+
+  SetLength(FFallbackTypefaces, Length(FFallbackTypefaces) + 1);
+  FFallbackTypefaces[High(FFallbackTypefaces)] := tf;
+  SetLength(FFallbackFonts, Length(FFallbackFonts) + 1);
+  FFallbackFonts[High(FFallbackFonts)] := f;
+  SetLength(FFallbackLogicalFonts, Length(FFallbackLogicalFonts) + 1);
+  FFallbackLogicalFonts[High(FFallbackLogicalFonts)] := lf;
+
+  fpGUI_Hilog(LOG_INFO, 'FONT FALLBACK LAZY: cp=U+' + IntToHex(cp, 4));
+
+  Result := High(FFallbackFonts);
+end;
+
+function TfpgOhosAggFontResource.ResolveFallbackIndex(const ch: string): Integer;
+var
+  i: Integer;
+begin
+  for i := 0 to High(FFallbackFonts) do
+    if (FFallbackFonts[i] <> nil) and OhosFontHasGlyph(FFallbackFonts[i], ch) then
+      Exit(i);
+  Result := AppendSystemFallback(ch);
 end;
 
 function TfpgOhosAggFontResource.EffectiveSF: Double; inline;
@@ -835,7 +867,6 @@ var
   j: Integer;
   ch: string;
   textWidth: Single;
-  ret: Int32;
   sf: Double;
 begin
   if txt = '' then Exit(0);
@@ -865,38 +896,23 @@ begin
     else
     begin
       textWidth := 0;
-      { 窗口路径的 CJK 字符先取 fallback，避免主字体的 .notdef 正宽度
-        把 fallback 挡掉。 }
-      if FrIsCJKChar(ch) then
-        for j := 0 to High(FFallbackFonts) do
-          if (FFallbackFonts[j] <> nil) and
-             (OH_Drawing_FontMeasureText(FFallbackFonts[j], PChar(ch),
-               Length(ch), TEXT_ENCODING_UTF8, nil, @textWidth) = 0) and
-             (textWidth > 0) then
-            Break;
+      { 主字体缺字（glyph=0）或 CJK/emoji 范围：先查 fallback 链，
+        链里没有再问系统。不能用 width>0 判断，.notdef 有正宽度。 }
+      if (FNativeFont = nil) or FrIsCJKChar(ch) or
+         (not OhosFontHasGlyph(FNativeFont, ch)) then
+      begin
+        j := ResolveFallbackIndex(ch);
+        if j >= 0 then
+          OH_Drawing_FontMeasureText(FFallbackFonts[j], PChar(ch), Length(ch),
+            TEXT_ENCODING_UTF8, nil, @textWidth);
+      end;
+
+      if (textWidth <= 0) and (FNativeFont <> nil) then
+        OH_Drawing_FontMeasureText(FNativeFont, PChar(ch), Length(ch),
+          TEXT_ENCODING_UTF8, nil, @textWidth);
 
       if textWidth <= 0 then
-      begin
-        if FNativeFont <> nil then
-        begin
-          ret := OH_Drawing_FontMeasureText(FNativeFont, PChar(ch), Length(ch),
-            TEXT_ENCODING_UTF8, nil, @textWidth);
-          if (ret <> 0) or (textWidth <= 0) then
-          begin
-            textWidth := 0;
-            for j := 0 to High(FFallbackFonts) do
-              if (FFallbackFonts[j] <> nil) and
-                 (OH_Drawing_FontMeasureText(FFallbackFonts[j], PChar(ch),
-                   Length(ch), TEXT_ENCODING_UTF8, nil, @textWidth) = 0) and
-                 (textWidth > 0) then
-                Break;
-            if textWidth <= 0 then
-              textWidth := FHeight * 3 div 5;
-          end;
-        end
-        else
-          textWidth := FHeight * 3 div 5;
-      end;
+        textWidth := FHeight * 3 div 5;
 
       total := total + Round(textWidth / sf);
     end;
