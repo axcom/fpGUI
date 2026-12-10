@@ -63,6 +63,11 @@ procedure OH_LOG_Print(logType: Integer; logLevel: Integer;
 // ── 日志辅助 ─────────────────────────────────────────────────────
 procedure fpGUI_Hilog(level: Integer; const Msg: String);
 
+var
+  { Hosts can turn off the verbose info stream once initialization is done;
+    warnings and errors are always emitted. }
+  fpGUI_LogVerbose: Boolean = True;
+
 const
   LIB_fpgBridge = 'libfp_bridge.so';
   
@@ -1405,6 +1410,9 @@ procedure fpGUI_Hilog(level: Integer; const Msg: String);
 var
   buf: array[0..1023] of Char;
 begin
+  // LOG_INFO is 4; suppress the verbose stream once startup has finished.
+  if (level <= 4) and (not fpGUI_LogVerbose) then
+    Exit;
   StrPLCopy(buf, Msg, SizeOf(buf) - 1);
   OH_LOG_Print(LOG_APP, level, FP_LOG_DOMAIN, FP_LOG_TAG, '%{public}s', buf);
 end;

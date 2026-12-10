@@ -82,16 +82,23 @@ type
     FUniformSwizzleRB: GLint;
     FFBO: GLuint;
     FColorTex: GLuint;
-    FStencilRB: GLuint;
+    FDepthStencilRB: GLuint;
     FFBOWidth: Integer;
     FFBOHeight: Integer;
     FHasFBO: Boolean;
     FPresentPending: Boolean;
+    FCopyTex: GLuint;
+    FCopyTexW: Integer;
+    FCopyTexH: Integer;
+    FCpuTex: GLuint;
+    FCpuTexW: Integer;
+    FCpuTexH: Integer;
     function  QuerySurfaceSize(out AW, AH: Integer): Boolean;
     function  CompileShader(AShaderType: GLuint; const ASource: string): GLuint;
     function  LinkProgram(AVert, AFrag: GLuint): GLuint;
     procedure CreatePresentResources;
     procedure ReleasePresentResources;
+    procedure ReleaseAuxTextures;
   public
     constructor Create;
     destructor  Destroy; override;
@@ -101,11 +108,14 @@ type
     procedure Suspend;
     procedure ResetFirstFrame;
     function  PresentTexture(ATexture: GLuint; ATexW, ATexH,
-      AWinW, AWinH: Integer; AFlipY, ASwizzleRB: Boolean): Boolean;
+      AWinW, AWinH: Integer; AFlipY, ASwizzleRB: Boolean;
+      AStretch: Boolean = False): Boolean;
     { Phase 2: retained off-screen render target. }
     function  EnsureFBO(AWidth, AHeight: Integer): Boolean;
     procedure BindFBO;
     procedure PresentFBO;
+    function  PresentCPUTexture(AData: Pointer; AW, AH: Integer): Boolean;
+    procedure PresentDefaultFrame(AW, AH: Integer);
     procedure ReleaseFBO;
     { Phase 3: recreate the EGLSurface/FBO after context loss. }
     function  Recover(AWidth, AHeight: Integer): Boolean;
@@ -117,6 +127,7 @@ type
     property  HasFBO: Boolean read FHasFBO;
     property  FBOWidth: Integer read FFBOWidth;
     property  FBOHeight: Integer read FFBOHeight;
+    property  FBOName: GLuint read FFBO;
     property  ColorTexture: GLuint read FColorTex;
   end;
 
@@ -124,6 +135,35 @@ var
   { When False, eglSwapBuffers does not block on vsync (lower latency, may
     tear).  Set before the first window is created.  Default: on. }
   GLVSyncEnabled: Boolean = True;
+  { Optional cap on the retained FBO width.  0 keeps the window's physical
+    size.  Hosts whose renderer has a fixed maximum texture/framebuffer width
+    set this before the first paint; the FBO keeps the window's aspect ratio
+    and the presenter upscales it. }
+  GLMaxRenderWidth: Integer = 0;
+  { When False, PresentFBO only swaps the EGL surface instead of drawing the
+    retained FBO texture.  Hosts that render straight into the default
+    framebuffer (e.g. through gl4es) use this so their output is not covered
+    by the empty retained FBO. }
+  GLPresentFBOTexture: Boolean = True;
+  { When True, PresentFBO copies the bottom-left WxH region of the default
+    framebuffer into a texture and stretches it over the whole window.  This
+    is for hosts whose GL renderer draws directly to the default surface. }
+  GLPresentFromDefault: Boolean = False;
+  GLPresentDefaultWidth: Integer = 0;
+  GLPresentDefaultHeight: Integer = 0;
+  { Host renders straight into the default EGL framebuffer, bypassing
+    fpGUI's retained FBO. }
+  GLDirectToScreen: Boolean = False;
+  { Optional CPU frame.  When GLCpuFrameData is not nil, the presenter
+    uploads it as an RGBA texture and stretches it over the window instead of
+    presenting the retained FBO.  The data is BGRA and row order bottom-up;
+    the presenter shader swizzles and flips it. }
+  GLCpuFrameData: Pointer = nil;
+  GLCpuFrameWidth: Integer = 0;
+  GLCpuFrameHeight: Integer = 0;
+  { Optional callback for the host's external GL state domain (gl4es/BGRA).
+    TfpgGameView calls it before each game frame. }
+  GLResetExternalState: procedure = nil;
 
 implementation
 
@@ -337,11 +377,17 @@ begin
   FUniformSwizzleRB := -1;
   FFBO := 0;
   FColorTex := 0;
-  FStencilRB := 0;
+  FDepthStencilRB := 0;
   FFBOWidth := 0;
   FFBOHeight := 0;
   FHasFBO := False;
   FPresentPending := False;
+  FCpuTex := 0;
+  FCpuTexW := 0;
+  FCpuTexH := 0;
+  FCopyTex := 0;
+  FCopyTexW := 0;
+  FCopyTexH := 0;
 end;
 
 destructor TfpgOhosGLWindow.Destroy;
@@ -349,6 +395,7 @@ begin
   if (FState = glsReady) and MakeCurrent then
   begin
     ReleasePresentResources;
+    ReleaseAuxTextures;
     ReleaseFBO;
   end
   else
@@ -357,8 +404,14 @@ begin
     FPresentVBO := 0;
     FFBO := 0;
     FColorTex := 0;
-    FStencilRB := 0;
+    FDepthStencilRB := 0;
     FHasFBO := False;
+    FCpuTex := 0;
+    FCpuTexW := 0;
+    FCpuTexH := 0;
+    FCopyTex := 0;
+    FCopyTexW := 0;
+    FCopyTexH := 0;
   end;
   Suspend;
   inherited Destroy;
@@ -525,6 +578,24 @@ begin
   FUniformSwizzleRB := -1;
 end;
 
+procedure TfpgOhosGLWindow.ReleaseAuxTextures;
+begin
+  if FCpuTex <> 0 then
+  begin
+    glDeleteTextures(1, @FCpuTex);
+    FCpuTex := 0;
+  end;
+  FCpuTexW := 0;
+  FCpuTexH := 0;
+  if FCopyTex <> 0 then
+  begin
+    glDeleteTextures(1, @FCopyTex);
+    FCopyTex := 0;
+  end;
+  FCopyTexW := 0;
+  FCopyTexH := 0;
+end;
+
 { ── Phase 2: retained FBO ─────────────────────────────────────────── }
 
 function TfpgOhosGLWindow.EnsureFBO(AWidth, AHeight: Integer): Boolean;
@@ -534,6 +605,15 @@ begin
   Result := False;
   if (AWidth <= 0) or (AHeight <= 0) then
     Exit;
+  { Optional cap: keep the window's aspect ratio but limit the retained FBO
+    width.  The presenter stretches it over the whole surface. }
+  if (GLMaxRenderWidth > 0) and (AWidth > GLMaxRenderWidth) then
+  begin
+    AHeight := Round(AHeight * GLMaxRenderWidth / AWidth);
+    AWidth := GLMaxRenderWidth;
+    if AHeight < 1 then
+      AHeight := 1;
+  end;
   if FHasFBO and (FFBOWidth = AWidth) and (FFBOHeight = AHeight) then
     Exit(True);
   if not MakeCurrent then
@@ -568,26 +648,56 @@ begin
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
     GL_TEXTURE_2D, FColorTex, 0);
 
-  glGenRenderbuffers(1, @FStencilRB);
-  if FStencilRB <> 0 then
+  // A combined depth+stencil renderbuffer is what the game's 3D renderer
+  // needs.  Some mobile GPUs reject a separate depth buffer next to a stencil
+  // buffer, so use the packed format first.  If that is unsupported, retry
+  // with depth-only, then colour-only, instead of failing the whole window.
+  glGenRenderbuffers(1, @FDepthStencilRB);
+  if FDepthStencilRB <> 0 then
   begin
-    glBindRenderbuffer(GL_RENDERBUFFER, FStencilRB);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, AWidth, AHeight);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
-      GL_RENDERBUFFER, FStencilRB);
+    glBindRenderbuffer(GL_RENDERBUFFER, FDepthStencilRB);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, AWidth, AHeight);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+      GL_RENDERBUFFER, FDepthStencilRB);
   end;
 
   if glCheckFramebufferStatus(GL_FRAMEBUFFER) <> GL_FRAMEBUFFER_COMPLETE then
   begin
-    GL_Log(GL_LOG_ERROR, 'GL FBO incomplete');
-    ReleaseFBO;
-    Exit;
+    if FDepthStencilRB <> 0 then
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+        GL_RENDERBUFFER, 0);
+    GL_Log(GL_LOG_WARN, 'GL FBO with depth/stencil incomplete, retrying depth-only');
+    if FDepthStencilRB <> 0 then
+    begin
+      glBindRenderbuffer(GL_RENDERBUFFER, FDepthStencilRB);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, AWidth, AHeight);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+        GL_RENDERBUFFER, FDepthStencilRB);
+    end;
+    if glCheckFramebufferStatus(GL_FRAMEBUFFER) <> GL_FRAMEBUFFER_COMPLETE then
+    begin
+      if FDepthStencilRB <> 0 then
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+          GL_RENDERBUFFER, 0);
+      GL_Log(GL_LOG_WARN, 'GL FBO with depth-only incomplete, retrying color-only');
+      if glCheckFramebufferStatus(GL_FRAMEBUFFER) <> GL_FRAMEBUFFER_COMPLETE then
+      begin
+        GL_Log(GL_LOG_ERROR, 'GL FBO incomplete');
+        ReleaseFBO;
+        Exit;
+      end;
+      if FDepthStencilRB <> 0 then
+      begin
+        glDeleteRenderbuffers(1, @FDepthStencilRB);
+        FDepthStencilRB := 0;
+      end;
+    end;
   end;
 
   glViewport(0, 0, AWidth, AHeight);
   glDisable(GL_SCISSOR_TEST);
   glClearColor(1.0, 1.0, 1.0, 1.0);
-  glClear(GL_COLOR_BUFFER_BIT or GL_STENCIL_BUFFER_BIT);
+  glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT or GL_STENCIL_BUFFER_BIT);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
   FHasFBO := True;
@@ -602,12 +712,112 @@ begin
   glViewport(0, 0, FFBOWidth, FFBOHeight);
 end;
 
+function TfpgOhosGLWindow.PresentCPUTexture(AData: Pointer;
+  AW, AH: Integer): Boolean;
+var
+  oldAlign: GLint;
+  internalFmt: GLint;
+begin
+  Result := False;
+  if (AData = nil) or (AW <= 0) or (AH <= 0) then
+    Exit;
+  if not MakeCurrent then
+    Exit;
+
+  if (FCpuTex = 0) or (FCpuTexW <> AW) or (FCpuTexH <> AH) then
+  begin
+    if FCpuTex <> 0 then
+      glDeleteTextures(1, @FCpuTex);
+    glGenTextures(1, @FCpuTex);
+    if FCpuTex = 0 then
+      Exit;
+    glBindTexture(GL_TEXTURE_2D, FCpuTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if TfpgOhosGLDisplay.Instance.IsES3 then
+      internalFmt := GL_RGBA8
+    else
+      internalFmt := GL_RGBA;
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, AW, AH, 0, GL_RGBA,
+      GL_UNSIGNED_BYTE, nil);
+    FCpuTexW := AW;
+    FCpuTexH := AH;
+  end;
+
+  glGetIntegerv(GL_UNPACK_ALIGNMENT, @oldAlign);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glBindTexture(GL_TEXTURE_2D, FCpuTex);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, AW, AH, GL_RGBA,
+    GL_UNSIGNED_BYTE, AData);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, oldAlign);
+
+  // screen32 is BGRA and top-down after I_ReverseScreen; the presenter
+  // flips it back for GL's bottom-up texture sampling.
+  Result := PresentTexture(FCpuTex, AW, AH, 0, 0, True, True, True);
+end;
+
+procedure TfpgOhosGLWindow.PresentDefaultFrame(AW, AH: Integer);
+begin
+  if (AW <= 0) or (AH <= 0) then
+    Exit;
+  if not MakeCurrent then
+    Exit;
+
+  if (FCopyTex = 0) or (FCopyTexW <> AW) or (FCopyTexH <> AH) then
+  begin
+    if FCopyTex <> 0 then
+      glDeleteTextures(1, @FCopyTex);
+    glGenTextures(1, @FCopyTex);
+    glBindTexture(GL_TEXTURE_2D, FCopyTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, AW, AH, 0, GL_RGBA,
+      GL_UNSIGNED_BYTE, nil);
+    FCopyTexW := AW;
+    FCopyTexH := AH;
+  end;
+
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glBindTexture(GL_TEXTURE_2D, FCopyTex);
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, AW, AH);
+  // glCopyTexSubImage2D preserves the default framebuffer's bottom-up rows,
+  // so do not flip the copied texture.
+  PresentTexture(FCopyTex, AW, AH, 0, 0, False, False, True);
+end;
+
 procedure TfpgOhosGLWindow.PresentFBO;
 begin
+  if GLCpuFrameData <> nil then
+  begin
+    if PresentCPUTexture(GLCpuFrameData, GLCpuFrameWidth, GLCpuFrameHeight) then
+      Exit;
+    // If the CPU upload failed, fall through to the retained FBO instead of
+    // leaving the window blank.
+  end;
+  if GLPresentFromDefault then
+  begin
+    PresentDefaultFrame(GLPresentDefaultWidth, GLPresentDefaultHeight);
+    Exit;
+  end;
+  if not GLPresentFBOTexture then
+  begin
+    // The host rendered directly into the default EGL framebuffer; just
+    // commit it.  Do not draw the (empty) retained FBO over it.
+    if MakeCurrent then
+      eglSwapBuffers(TfpgOhosGLDisplay.Instance.Display, FEGLSurface);
+    Exit;
+  end;
   if not FHasFBO then
     Exit;
+  // Stretch the retained FBO over the whole EGL surface.  When the FBO is
+  // already window-sized this is identical to a 1:1 blit.  The engine's GL
+  // pages are already in window orientation inside the FBO, so do not flip.
   PresentTexture(FColorTex, FFBOWidth, FFBOHeight,
-    FFBOWidth, FFBOHeight, False, False);
+    FWidth, FHeight, False, False, True);
 end;
 
 procedure TfpgOhosGLWindow.ReleaseFBO;
@@ -617,10 +827,10 @@ begin
     glDeleteFramebuffers(1, @FFBO);
     FFBO := 0;
   end;
-  if FStencilRB <> 0 then
+  if FDepthStencilRB <> 0 then
   begin
-    glDeleteRenderbuffers(1, @FStencilRB);
-    FStencilRB := 0;
+    glDeleteRenderbuffers(1, @FDepthStencilRB);
+    FDepthStencilRB := 0;
   end;
   if FColorTex <> 0 then
   begin
@@ -722,6 +932,20 @@ procedure TfpgOhosGLWindow.Suspend;
 begin
   if FEGLSurface <> EGL_NO_SURFACE then
   begin
+    // Release the auxiliary textures while the context is still current.
+    // If the context has already been lost, just forget the names; deleting
+    // them in a new context would target unrelated objects.
+    if (FState = glsReady) and MakeCurrent then
+      ReleaseAuxTextures
+    else
+    begin
+      FCpuTex := 0;
+      FCpuTexW := 0;
+      FCpuTexH := 0;
+      FCopyTex := 0;
+      FCopyTexW := 0;
+      FCopyTexH := 0;
+    end;
     if TfpgOhosGLDisplay.Instance.Display <> EGL_NO_DISPLAY then
     begin
       eglMakeCurrent(TfpgOhosGLDisplay.Instance.Display,
@@ -740,10 +964,13 @@ begin
 end;
 
 function TfpgOhosGLWindow.PresentTexture(ATexture: GLuint;
-  ATexW, ATexH, AWinW, AWinH: Integer; AFlipY, ASwizzleRB: Boolean): Boolean;
+  ATexW, ATexH, AWinW, AWinH: Integer; AFlipY, ASwizzleRB: Boolean;
+  AStretch: Boolean = False): Boolean;
 var
   sw, sh, vw, vh, surfW, surfH: Integer;
   uvx, uvy: Single;
+  depthTest, stencilTest, cullFace, blend, scissor, depthMask: GLboolean;
+  colorMask: array[0..3] of GLboolean;
 begin
   Result := False;
   if (FState <> glsReady) or (ATexture = 0) or (FPresentProgram = 0) then
@@ -784,30 +1011,60 @@ begin
   if surfH <= 0 then
     surfH := AWinH;
 
-  vw := AWinW;
-  if ATexW < vw then
-    vw := ATexW;
-  if surfW < vw then
+  if AStretch then
+  begin
     vw := surfW;
-  vh := AWinH;
-  if ATexH < vh then
-    vh := ATexH;
-  if surfH < vh then
     vh := surfH;
+    uvx := 1.0;
+    uvy := 1.0;
+  end
+  else
+  begin
+    vw := AWinW;
+    if ATexW < vw then
+      vw := ATexW;
+    if surfW < vw then
+      vw := surfW;
+    vh := AWinH;
+    if ATexH < vh then
+      vh := ATexH;
+    if surfH < vh then
+      vh := surfH;
+    uvx := vw / ATexW;
+    uvy := vh / ATexH;
+  end;
   if (vw <= 0) or (vh <= 0) then
     Exit;
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+  // The game leaves depth test (and possibly cull/stencil) enabled.  The
+  // EGL surface may keep its depth buffer across frames; with GL_LESS the
+  // full-screen quad at z=0 writes once and then fails every later frame,
+  // leaving only the white clear visible.  Save the incoming state and
+  // restore it after the quad so gl4es' cached state stays in sync.
+  depthTest := glIsEnabled(GL_DEPTH_TEST);
+  stencilTest := glIsEnabled(GL_STENCIL_TEST);
+  cullFace := glIsEnabled(GL_CULL_FACE);
+  blend := glIsEnabled(GL_BLEND);
+  scissor := glIsEnabled(GL_SCISSOR_TEST);
+  glGetBooleanv(GL_DEPTH_WRITEMASK, @depthMask);
+  glGetBooleanv(GL_COLOR_WRITEMASK, @colorMask);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_FALSE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glClearColor(1.0, 1.0, 1.0, 1.0);
   glClear(GL_COLOR_BUFFER_BIT);
 
   { Top-left aligned, in GL's bottom-left coordinate system. }
-  glViewport(0, surfH - vh, vw, vh);
-
-  uvx := vw / ATexW;
-  uvy := vh / ATexH;
+  if AStretch then
+    glViewport(0, 0, vw, vh)
+  else
+    glViewport(0, surfH - vh, vw, vh);
 
   glUseProgram(FPresentProgram);
   glActiveTexture(GL_TEXTURE0);
@@ -831,6 +1088,29 @@ begin
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, SizeOf(TPresentVertex),
     Pointer(PtrUInt(8)));
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  glDepthMask(depthMask);
+  glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+  if depthTest <> GL_FALSE then
+    glEnable(GL_DEPTH_TEST)
+  else
+    glDisable(GL_DEPTH_TEST);
+  if stencilTest <> GL_FALSE then
+    glEnable(GL_STENCIL_TEST)
+  else
+    glDisable(GL_STENCIL_TEST);
+  if cullFace <> GL_FALSE then
+    glEnable(GL_CULL_FACE)
+  else
+    glDisable(GL_CULL_FACE);
+  if blend <> GL_FALSE then
+    glEnable(GL_BLEND)
+  else
+    glDisable(GL_BLEND);
+  if scissor <> GL_FALSE then
+    glEnable(GL_SCISSOR_TEST)
+  else
+    glDisable(GL_SCISSOR_TEST);
 
   if eglSwapBuffers(TfpgOhosGLDisplay.Instance.Display, FEGLSurface) = 0 then
   begin

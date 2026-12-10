@@ -87,6 +87,8 @@ type
   public
     constructor Create(awidget: TfpgWidgetBase); override;
     destructor  Destroy; override;
+    { Exposed for hosts that render with raw GL from their own event loop. }
+    property GLWindow: TfpgOhosGLWindow read FGLWindow;
     procedure GradientFill(ARect: TfpgRect; AStart, AStop: TfpgColor;
       ADirection: TGradientDirection); override;
     procedure CopyRect(ADest_x, ADest_y: TfpgCoord; ASrcCanvas: TfpgCanvasBase;
@@ -283,6 +285,11 @@ begin
   end;
   if (AWidth <= 0) or (AHeight <= 0) then
     Exit;
+  if (GLMaxRenderWidth > 0) and (AWidth > GLMaxRenderWidth) then
+  begin
+    AHeight := Round(AHeight * GLMaxRenderWidth / AWidth);
+    AWidth := GLMaxRenderWidth;
+  end;
 
   FLastGLHandle := win.WinHandle;
   Result := GetOrCreateGLWindow(win.WinHandle, AWidth, AHeight);

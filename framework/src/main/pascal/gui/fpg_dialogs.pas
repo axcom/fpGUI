@@ -276,6 +276,7 @@ var
   var
     w: integer;
     m: integer;
+    hardBreak: integer;
   begin
     s2  := s;
     w   := AFont.GetTextWidth(s2);
@@ -285,6 +286,14 @@ var
       begin
         m := UTF8Length(s);
         repeat
+          { Always keep at least one character.  A single character wider
+            than ALineWidth would otherwise let m drop to 0 and hang below. }
+          if m <= 1 then
+          begin
+            s2 := UTF8Copy(s, 1, 1);
+            w  := AFont.GetTextWidth(s2);
+            Break;
+          end;
           Dec(m);
           s2  := UTF8Copy(s,1,m);
           w   := AFont.GetTextWidth(s2);
@@ -292,11 +301,19 @@ var
         if w > maxw then
           maxw := w;
 
-        // are we in the middle of a word. If so find the beginning of word.
-        while UTF8Copy(s2, m, m+1) <> ' ' do
+        { Prefer breaking at a space.  CJK text has no spaces, so fall back
+          to the width-limited hard break instead of searching forever. }
+        hardBreak := m;
+        while (m > 1) and (UTF8Copy(s2, m, 1) <> ' ') do
         begin
           Dec(m);
-          s2  := UTF8Copy(s,1,m);
+          s2 := UTF8Copy(s, 1, m);
+        end;
+        if m = 1 then
+        begin
+          m  := hardBreak;
+          s2 := UTF8Copy(s, 1, m);
+          w  := AFont.GetTextWidth(s2);
         end;
 
         ALines.Add(s2);

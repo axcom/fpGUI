@@ -11,7 +11,9 @@
     native_drawing (GPU-accelerated via Skia) paths.
     Define NO_AGGCANVAS to use the native OHOS_Drawing API instead. }
   {$define NO_AGGCANVAS}
+  {$ifndef NO_GLPresenter}
   {$define GLPresenter}
+  {$endif}
 {$endif}
 
 { GLBackend is the Phase 2 TfpgGLCanvas backend.  It always includes the

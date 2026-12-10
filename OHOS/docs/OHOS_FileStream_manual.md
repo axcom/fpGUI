@@ -483,4 +483,3 @@ TOhosFileStream: I/O 错误 op=0 uri=file://docs/... OHOS=13900002
 
 ---
 
-*实现细节与桥协议见同目录《OHOS_FilePicker桥接实施记录.md》第二部分。*

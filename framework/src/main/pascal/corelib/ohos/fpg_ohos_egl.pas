@@ -82,6 +82,8 @@ const
   GL_BLEND              = $0BE2;
   GL_SCISSOR_TEST       = $0C11;
   GL_STENCIL_TEST       = $0B90;
+  GL_DEPTH_TEST         = $0B71;
+  GL_CULL_FACE          = $0B44;
 
   GL_ZERO                = 0;
   GL_ONE                 = 1;
@@ -115,13 +117,26 @@ const
   GL_LINK_STATUS     = $8B82;
   GL_INFO_LOG_LENGTH = $8B84;
 
+  GL_FRONT           = $0404;
+  GL_BACK            = $0405;
+  GL_READ_BUFFER     = $0C02;
+  GL_SCISSOR_BOX     = $0C10;
+  GL_VIEWPORT        = $0BA2;
+  GL_COLOR_WRITEMASK = $0C23;
+  GL_DEPTH_WRITEMASK = $0B72;
+
   GL_FRAMEBUFFER          = $8D40;
   GL_READ_FRAMEBUFFER     = $8CA8;
   GL_DRAW_FRAMEBUFFER     = $8CA9;
   GL_RENDERBUFFER         = $8D41;
   GL_COLOR_ATTACHMENT0    = $8CE0;
+  GL_DEPTH_ATTACHMENT     = $8D00;
   GL_STENCIL_ATTACHMENT   = $8D20;
+  GL_DEPTH_STENCIL_ATTACHMENT = $821A;
   GL_STENCIL_INDEX8       = $8D48;
+  GL_DEPTH_COMPONENT16    = $81A5;
+  GL_DEPTH_COMPONENT24    = $81A6;
+  GL_DEPTH24_STENCIL8     = $88F0;
   GL_FRAMEBUFFER_COMPLETE = $8CD5;
   GL_FRAMEBUFFER_BINDING  = $8CA6;
 
@@ -190,15 +205,19 @@ function eglGetProcAddress(procname: PChar): Pointer; cdecl; external LIB_EGL;
 function glGetError: GLenum; cdecl; external LIB_GLES3;
 function glGetString(name: GLenum): PChar; cdecl; external LIB_GLES3;
 procedure glGetIntegerv(pname: GLenum; params: PGLint); cdecl; external LIB_GLES3;
+function glIsEnabled(cap: GLenum): GLboolean; cdecl; external LIB_GLES3;
+procedure glGetBooleanv(pname: GLenum; params: Pointer); cdecl; external LIB_GLES3;
 
 procedure glClearColor(red, green, blue, alpha: GLfloat); cdecl; external LIB_GLES3;
 procedure glClear(mask: GLbitfield); cdecl; external LIB_GLES3;
+procedure glReadBuffer(mode: GLenum); cdecl; external LIB_GLES3;
 procedure glViewport(x, y: GLint; width, height: GLsizei); cdecl; external LIB_GLES3;
 procedure glEnable(cap: GLenum); cdecl; external LIB_GLES3;
 procedure glDisable(cap: GLenum); cdecl; external LIB_GLES3;
 procedure glBlendFunc(sfactor, dfactor: GLenum); cdecl; external LIB_GLES3;
 procedure glScissor(x, y: GLint; width, height: GLsizei); cdecl; external LIB_GLES3;
 procedure glColorMask(red, green, blue, alpha: GLboolean); cdecl; external LIB_GLES3;
+procedure glDepthMask(flag: GLboolean); cdecl; external LIB_GLES3;
 procedure glStencilFunc(func: GLenum; ref_: GLint; mask: GLuint); cdecl; external LIB_GLES3;
 procedure glStencilOp(fail, zfail, zpass: GLenum); cdecl; external LIB_GLES3;
 procedure glStencilMask(mask: GLuint); cdecl; external LIB_GLES3;
@@ -213,6 +232,9 @@ procedure glTexSubImage2D(target: GLenum; level, xoffset, yoffset: GLint;
   width, height: GLsizei; format, type_: GLenum; pixels: Pointer); cdecl; external LIB_GLES3;
 procedure glCopyTexSubImage2D(target: GLenum; level, xoffset, yoffset,
   x, y: GLint; width, height: GLsizei); cdecl; external LIB_GLES3;
+procedure glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1,
+  dstX0, dstY0, dstX1, dstY1: GLint; mask: GLbitfield;
+  filter: GLenum); cdecl; external LIB_GLES3;
 procedure glTexParameteri(target, pname: GLenum; param: GLint); cdecl; external LIB_GLES3;
 procedure glPixelStorei(pname: GLenum; param: GLint); cdecl; external LIB_GLES3;
 procedure glActiveTexture(texture: GLenum); cdecl; external LIB_GLES3;
