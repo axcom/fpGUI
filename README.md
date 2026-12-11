@@ -60,7 +60,10 @@ end.
 
 3- 复制 build-ohos 下  <ABI> 目录内的.so库 到 DevEco 工程目录下的 libs 目录对应的 <ABI> 目录下。
 
-另：注意修改DevEco 工程 `src\main\ets\common\FpAppConfig.ets` 内的 **APP_LIB_NAME** 为你的.so库名。
+另：
+a. DevEco工程可直接使用 fpGUI\OHOS\libfp_bridge 做为模板工程。
+
+b. 注意修改DevEco 工程 `src\main\ets\common\FpAppConfig.ets` 内的 **APP_LIB_NAME** 为你的.so库名。
 
 
 
